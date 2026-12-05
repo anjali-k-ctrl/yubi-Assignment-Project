@@ -4,7 +4,7 @@
 **Candidate Name:** Anjali Kushwaha  
 **Institution & Roll Identifier:** Vellore Institute of Technology, Bhopal | 23BAI10634
 **GitHub Repository Link:** https://github.com/anjali-k-ctrl/yubi-Assignment-Project  
-**Target Commit Hash:** [Git Commit SHA]
+**Target Commit Hash:** `eb440ced71da2948f250f8b9c93f2564b80d83e5`
 
 ## 1. Problem Definition
 
