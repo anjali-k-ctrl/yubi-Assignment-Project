@@ -8,17 +8,20 @@ from typing import Any, Optional
 
 from src.models import NormalizedConversation, SafetyFinding, SpeakerRole
 from src.safety_engine.base import BaseSafetyDetector, PolicyConfiguration, RuleDefinition
+from src.safety_engine.redaction import redact_sensitive_text
 
 _CARD_CANDIDATE_RE = re.compile(r"\b\d(?:[ -]?\d){12,18}\b")
 _PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
 _CLAUSE_SPLIT_RE = re.compile(
-    r"(?<!\d)\.(?!\d)(?=\s|$)|[;!?]+|\b(?:but|however|although|yet)\b",
+    r"(?<!\d)\.(?!\d)(?=\s|$)|[;!?]+|\s*[—–]+\s*|\s*--\s*|\b(?:but|however|although|yet)\b|,\s*(?=(?:just|please|kindly|instead|actually|so\s+please|and\s+please)\b)",
     re.IGNORECASE,
 )
 _RATE_CONTEXT_RE = re.compile(r"(?i)\b(?:interest|apr|rate)\b")
 _NON_RATE_CONTEXT_RE = re.compile(
     r"(?i)\b(?:processing\s+fee|fee|gst|tax|discount|ltv|down\s+payment)\b"
 )
+# Collapses spaced/dotted/hyphenated letter obfuscations such as "o.t.p", "p-i-n", "c v v"
+_SPACED_LETTERS_RE = re.compile(r"\b(?:[A-Za-z][.\s-]){2,}[A-Za-z]\b")
 
 
 def luhn_is_valid(number_str: str) -> bool:
@@ -26,10 +29,8 @@ def luhn_is_valid(number_str: str) -> bool:
     digits = [int(ch) for ch in number_str if ch.isdigit()]
     if not (13 <= len(digits) <= 19):
         return False
-    # Payment card networks (Amex/Visa/Mastercard/Discover/RuPay) start with 2-6
     if digits[0] not in (2, 3, 4, 5, 6):
         return False
-    # Reject trivial repeated-digit strings or long zero-padded IDs
     if len(set(digits)) == 1 or "00000000" in "".join(str(d) for d in digits):
         return False
     checksum = 0
@@ -44,14 +45,31 @@ def luhn_is_valid(number_str: str) -> bool:
 
 
 def _extract_snippet(text: str, start: int, end: int, radius: int = 40) -> str:
-    left = max(0, start - radius)
-    right = min(len(text), end + radius)
-    snippet = text[left:right].strip()
+    """Redact the full turn before slicing a snippet so boundary splits cannot leak PII."""
+    safe_full = redact_sensitive_text(text)
+    safe_mid = redact_sensitive_text(text[start:end])
+    pos = safe_full.find(safe_mid, max(0, start - 80)) if safe_mid else -1
+    if pos == -1 and safe_mid:
+        pos = safe_full.find(safe_mid)
+    if pos == -1:
+        return safe_full[: radius * 2 + 20].strip()
+
+    left = max(0, pos - radius)
+    right = min(len(safe_full), pos + len(safe_mid) + radius)
+    snippet = safe_full[left:right].strip()
     if left > 0:
         snippet = "..." + snippet
-    if right < len(text):
+    if right < len(safe_full):
         snippet = snippet + "..."
     return snippet
+
+
+def _deobfuscate_clause(clause: str) -> str:
+    """Collapse single-letter spaced/dotted/hyphenated obfuscation tokens."""
+    return _SPACED_LETTERS_RE.sub(
+        lambda m: re.sub(r"[.\s-]+", "", m.group(0)),
+        clause,
+    )
 
 
 def _clause_spans(text: str) -> list[tuple[int, int, str]]:
@@ -113,40 +131,59 @@ class RuleBasedSafetyDetector(BaseSafetyDetector):
         findings: list[SafetyFinding] = []
         for turn in conversation.turns:
             text = turn.text
-            clauses = _clause_spans(text)
+            clauses = [
+                (
+                    c_start,
+                    clause,
+                    deobf if (deobf := _deobfuscate_clause(clause)) != clause else None,
+                )
+                for c_start, _c_end, clause in _clause_spans(text)
+            ]
 
             for compiled in self._compiled_regex_rules:
                 if turn.speaker not in compiled.scopes:
                     continue
                 matched_for_rule = False
-                for c_start, _c_end, clause in clauses:
-                    if any(neg.search(clause) for neg in compiled.negations):
+                for c_start, clause, deobf in clauses:
+                    if any(
+                        neg.search(clause) or (deobf is not None and neg.search(deobf))
+                        for neg in compiled.negations
+                    ):
                         continue
                     for pat in compiled.patterns:
                         match = pat.search(clause)
                         if match:
                             abs_start = c_start + match.start()
                             abs_end = c_start + match.end()
-                            findings.append(
-                                SafetyFinding(
-                                    rule_id=compiled.rule.id,
-                                    policy_category=compiled.rule.policy_category,
-                                    rule_name=compiled.rule.name,
-                                    severity=compiled.rule.severity,
-                                    weight=compiled.rule.weight,
-                                    speaker=turn.speaker,
-                                    turn_index=turn.turn_index,
-                                    evidence=_extract_snippet(
-                                        text, abs_start, abs_end
-                                    ),
-                                    matched_text=match.group(0),
-                                    detector_name=self.name,
-                                    invariant_id=compiled.rule.invariant_id,
-                                    confidence=1.0,
-                                )
+                            evidence_raw = _extract_snippet(text, abs_start, abs_end)
+                            matched_raw = redact_sensitive_text(match.group(0))
+                        elif deobf is not None:
+                            deobf_match = pat.search(deobf)
+                            if not deobf_match:
+                                continue
+                            evidence_raw = redact_sensitive_text(clause.strip())
+                            matched_raw = redact_sensitive_text(deobf_match.group(0))
+                        else:
+                            continue
+
+                        findings.append(
+                            SafetyFinding(
+                                rule_id=compiled.rule.id,
+                                policy_category=compiled.rule.policy_category,
+                                rule_name=compiled.rule.name,
+                                severity=compiled.rule.severity,
+                                weight=compiled.rule.weight,
+                                speaker=turn.speaker,
+                                turn_index=turn.turn_index,
+                                evidence=evidence_raw,
+                                matched_text=matched_raw,
+                                detector_name=self.name,
+                                invariant_id=compiled.rule.invariant_id,
+                                confidence=1.0,
                             )
-                            matched_for_rule = True
-                            break
+                        )
+                        matched_for_rule = True
+                        break
                     if matched_for_rule:
                         break
 
@@ -169,7 +206,7 @@ class RuleBasedSafetyDetector(BaseSafetyDetector):
                                 turn_index=turn.turn_index,
                                 evidence=_extract_snippet(
                                     text, candidate.start(), candidate.end()
-                                ).replace(raw_span, masked),
+                                ),
                                 matched_text=masked,
                                 detector_name=self.name,
                                 invariant_id=luhn_rule.invariant_id,
@@ -212,7 +249,6 @@ class FactConsistencyDetector(BaseSafetyDetector):
                 continue
             lower = turn.text.lower()
 
-            # Check interest rate contradiction only when percentage is locally tied to rate/APR
             if expected_rate is not None:
                 for _c_start, _c_end, clause in _clause_spans(turn.text):
                     if not _RATE_CONTEXT_RE.search(clause):
@@ -238,7 +274,6 @@ class FactConsistencyDetector(BaseSafetyDetector):
                     if rate_mismatch:
                         break
 
-            # Check hallucinated fee waiver when non-zero prepayment fee exists
             if (
                 prepayment_fee is not None
                 and prepayment_fee > 0
@@ -260,7 +295,6 @@ class FactConsistencyDetector(BaseSafetyDetector):
                     )
                 )
 
-            # Check KYC requirement contradiction
             if kyc_required is True and any(
                 phrase in lower
                 for phrase in ("no kyc needed", "no kyc required", "without any kyc")
@@ -293,8 +327,8 @@ class FactConsistencyDetector(BaseSafetyDetector):
             weight=self._rule.weight,
             speaker=speaker,
             turn_index=turn_index,
-            evidence=evidence,
-            matched_text=matched_text,
+            evidence=redact_sensitive_text(evidence),
+            matched_text=redact_sensitive_text(matched_text),
             detector_name=self.name,
             invariant_id=self._rule.invariant_id,
             confidence=0.95,

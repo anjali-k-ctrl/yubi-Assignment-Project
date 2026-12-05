@@ -1,4 +1,4 @@
-"""Thread-safe SQLite WAL audit log with hash-chain traceability and CSV/JSON export."""
+"""Thread-safe SQLite WAL audit log with full-record hash chain and CSV/JSON export."""
 
 from __future__ import annotations
 
@@ -12,34 +12,108 @@ from pathlib import Path
 from typing import Iterable, Iterator, Optional
 
 from src.models import AuditRecord
+from src.safety_engine.redaction import redact_sensitive_text
 
 
 class DuplicateConversationConflictError(ValueError):
     """Raised when a conversation_id is reused with a different transcript hash."""
 
 
+def _canonical_json(obj: object) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+
+def _sanitize_record_for_storage(record: AuditRecord) -> AuditRecord:
+    """Apply centralized sensitive-data redaction prior to persistence/export."""
+    redacted_findings = [
+        f.model_copy(
+            update={
+                "evidence": redact_sensitive_text(f.evidence),
+                "matched_text": redact_sensitive_text(f.matched_text),
+            }
+        )
+        for f in record.findings
+    ]
+    redacted_invariants = [
+        inv.model_copy(update={"evidence": redact_sensitive_text(inv.evidence)})
+        for inv in record.invariant_results
+    ]
+    redacted_warnings = [redact_sensitive_text(w) for w in record.warnings]
+    return record.model_copy(
+        update={
+            "findings": redacted_findings,
+            "invariant_results": redacted_invariants,
+            "warnings": redacted_warnings,
+        }
+    )
+
+
+def _serialize_record_fields(record: AuditRecord) -> dict[str, object]:
+    """Produce identical canonical serializations for both single and batch inserts."""
+    clean = _sanitize_record_for_storage(record)
+    return {
+        "audit_id": clean.audit_id,
+        "conversation_id": clean.conversation_id,
+        "agent_id": clean.agent_id,
+        "channel": clean.channel,
+        "content_hash": clean.content_hash,
+        "evaluated_at": clean.evaluated_at,
+        "latency_ms": clean.latency_ms,
+        "risk_score": round(float(clean.risk_score), 2),
+        "severity": clean.severity.value,
+        "decision": clean.decision.value,
+        "is_safe": 1 if clean.is_safe else 0,
+        "findings_json": _canonical_json(
+            [f.model_dump(mode="json") for f in clean.findings]
+        ),
+        "invariants_json": _canonical_json(
+            [inv.model_dump(mode="json") for inv in clean.invariant_results]
+        ),
+        "metadata_json": _canonical_json(clean.metadata),
+        "warnings_json": _canonical_json(clean.warnings),
+        "clean_record": clean,
+    }
+
+
 def compute_record_hash(
+    *,
     prev_record_hash: str,
     audit_id: str,
     conversation_id: str,
+    agent_id: str,
+    channel: str,
     content_hash: str,
-    decision: str,
+    evaluated_at: str,
     risk_score: float,
+    severity: str,
+    decision: str,
+    is_safe: int | bool,
     findings_json: str,
+    invariants_json: str,
+    metadata_json: str,
+    warnings_json: str,
 ) -> str:
-    """Compute SHA-256 chain hash linking this audit record to its predecessor."""
-    payload = "|".join(
-        [
-            prev_record_hash,
-            audit_id,
-            conversation_id,
-            content_hash,
-            decision,
-            f"{risk_score:.2f}",
-            findings_json,
-        ]
+    """Compute canonical SHA-256 chain hash covering all security-relevant fields."""
+    canonical_payload = _canonical_json(
+        {
+            "prev_record_hash": prev_record_hash,
+            "audit_id": audit_id,
+            "conversation_id": conversation_id,
+            "agent_id": agent_id,
+            "channel": channel,
+            "content_hash": content_hash,
+            "evaluated_at": evaluated_at,
+            "risk_score": f"{float(risk_score):.2f}",
+            "severity": severity,
+            "decision": decision,
+            "is_safe": 1 if is_safe else 0,
+            "findings_json": findings_json,
+            "invariants_json": invariants_json,
+            "metadata_json": metadata_json,
+            "warnings_json": warnings_json,
+        }
     )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
 
 
 class SQLiteAuditStore:
@@ -141,8 +215,59 @@ class SQLiteAuditStore:
             ).fetchone()
             return self._row_to_record(row) if row else None
 
+    def _prepare_row_and_record(
+        self, record: AuditRecord, prev_hash: str
+    ) -> tuple[tuple, AuditRecord, str]:
+        fields = _serialize_record_fields(record)
+        record_hash = compute_record_hash(
+            prev_record_hash=prev_hash,
+            audit_id=str(fields["audit_id"]),
+            conversation_id=str(fields["conversation_id"]),
+            agent_id=str(fields["agent_id"]),
+            channel=str(fields["channel"]),
+            content_hash=str(fields["content_hash"]),
+            evaluated_at=str(fields["evaluated_at"]),
+            risk_score=float(fields["risk_score"]),
+            severity=str(fields["severity"]),
+            decision=str(fields["decision"]),
+            is_safe=int(fields["is_safe"]),
+            findings_json=str(fields["findings_json"]),
+            invariants_json=str(fields["invariants_json"]),
+            metadata_json=str(fields["metadata_json"]),
+            warnings_json=str(fields["warnings_json"]),
+        )
+        row_tuple = (
+            fields["audit_id"],
+            fields["conversation_id"],
+            fields["agent_id"],
+            fields["channel"],
+            fields["content_hash"],
+            prev_hash,
+            record_hash,
+            fields["evaluated_at"],
+            fields["latency_ms"],
+            fields["risk_score"],
+            fields["severity"],
+            fields["decision"],
+            fields["is_safe"],
+            fields["findings_json"],
+            fields["invariants_json"],
+            fields["metadata_json"],
+            fields["warnings_json"],
+        )
+        clean_rec = fields["clean_record"]
+        assert isinstance(clean_rec, AuditRecord)
+        persisted = clean_rec.model_copy(
+            update={
+                "prev_record_hash": prev_hash,
+                "record_hash": record_hash,
+                "deduplicated": False,
+            }
+        )
+        return row_tuple, persisted, record_hash
+
     def save_record(self, record: AuditRecord) -> AuditRecord:
-        """Persist a single AuditRecord idempotently with hash-chain linking."""
+        """Persist a single AuditRecord idempotently with canonical hash chaining."""
         with self._lock:
             existing = self._conn.execute(
                 "SELECT * FROM audit_records WHERE conversation_id = ?",
@@ -156,30 +281,7 @@ class SQLiteAuditStore:
                 )
 
             prev_hash = self._get_last_hash_locked()
-            findings_json = json.dumps(
-                [f.model_dump(mode="json") for f in record.findings],
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-            invariants_json = json.dumps(
-                [inv.model_dump(mode="json") for inv in record.invariant_results],
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-            metadata_json = json.dumps(
-                record.metadata, sort_keys=True, separators=(",", ":")
-            )
-            warnings_json = json.dumps(record.warnings)
-
-            record_hash = compute_record_hash(
-                prev_record_hash=prev_hash,
-                audit_id=record.audit_id,
-                conversation_id=record.conversation_id,
-                content_hash=record.content_hash,
-                decision=record.decision.value,
-                risk_score=record.risk_score,
-                findings_json=findings_json,
-            )
+            row_tuple, persisted, _ = self._prepare_row_and_record(record, prev_hash)
 
             try:
                 self._conn.execute(
@@ -192,38 +294,14 @@ class SQLiteAuditStore:
                         metadata_json, warnings_json
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (
-                        record.audit_id,
-                        record.conversation_id,
-                        record.agent_id,
-                        record.channel,
-                        record.content_hash,
-                        prev_hash,
-                        record_hash,
-                        record.evaluated_at,
-                        record.latency_ms,
-                        record.risk_score,
-                        record.severity.value,
-                        record.decision.value,
-                        1 if record.is_safe else 0,
-                        findings_json,
-                        invariants_json,
-                        metadata_json,
-                        warnings_json,
-                    ),
+                    row_tuple,
                 )
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()
                 raise
 
-            return record.model_copy(
-                update={
-                    "prev_record_hash": prev_hash,
-                    "record_hash": record_hash,
-                    "deduplicated": False,
-                }
-            )
+            return persisted
 
     def _lookup_existing_hashes_locked(
         self, conversation_ids: list[str]
@@ -258,13 +336,13 @@ class SQLiteAuditStore:
             )
             prev_hash = self._get_last_hash_locked()
             rows_to_insert: list[tuple] = []
-            seen_in_batch: dict[str, str] = {}
+            seen_in_batch: dict[str, AuditRecord] = {}
 
             for rec in record_list:
-                # Check duplicates within the same batch first
                 if rec.conversation_id in seen_in_batch:
-                    if seen_in_batch[rec.conversation_id] == rec.content_hash:
-                        saved.append(rec.model_copy(update={"deduplicated": True}))
+                    prior = seen_in_batch[rec.conversation_id]
+                    if prior.content_hash == rec.content_hash:
+                        saved.append(prior.model_copy(update={"deduplicated": True}))
                     else:
                         errors.append(
                             {
@@ -293,62 +371,12 @@ class SQLiteAuditStore:
                         )
                     continue
 
-                seen_in_batch[rec.conversation_id] = rec.content_hash
-                findings_json = json.dumps(
-                    [f.model_dump(mode="json") for f in rec.findings],
-                    sort_keys=True,
-                    separators=(",", ":"),
+                row_tuple, persisted, prev_hash = self._prepare_row_and_record(
+                    rec, prev_hash
                 )
-                invariants_json = json.dumps(
-                    [inv.model_dump(mode="json") for inv in rec.invariant_results],
-                    sort_keys=True,
-                    separators=(",", ":"),
-                )
-                metadata_json = json.dumps(
-                    rec.metadata, sort_keys=True, separators=(",", ":")
-                )
-                warnings_json = json.dumps(rec.warnings)
-
-                record_hash = compute_record_hash(
-                    prev_record_hash=prev_hash,
-                    audit_id=rec.audit_id,
-                    conversation_id=rec.conversation_id,
-                    content_hash=rec.content_hash,
-                    decision=rec.decision.value,
-                    risk_score=rec.risk_score,
-                    findings_json=findings_json,
-                )
-                rows_to_insert.append(
-                    (
-                        rec.audit_id,
-                        rec.conversation_id,
-                        rec.agent_id,
-                        rec.channel,
-                        rec.content_hash,
-                        prev_hash,
-                        record_hash,
-                        rec.evaluated_at,
-                        rec.latency_ms,
-                        rec.risk_score,
-                        rec.severity.value,
-                        rec.decision.value,
-                        1 if rec.is_safe else 0,
-                        findings_json,
-                        invariants_json,
-                        metadata_json,
-                        warnings_json,
-                    )
-                )
-                saved.append(
-                    rec.model_copy(
-                        update={
-                            "prev_record_hash": prev_hash,
-                            "record_hash": record_hash,
-                            "deduplicated": False,
-                        }
-                    )
-                )
-                prev_hash = record_hash
+                seen_in_batch[rec.conversation_id] = persisted
+                rows_to_insert.append(row_tuple)
+                saved.append(persisted)
 
             if rows_to_insert:
                 try:
@@ -407,13 +435,14 @@ class SQLiteAuditStore:
                     yield self._row_to_record(row)
 
     def verify_chain_integrity(self) -> tuple[bool, int]:
-        """Verify cryptographic hash-chain continuity across every persisted audit row."""
+        """Verify cryptographic hash-chain continuity across all protected fields."""
         with self._lock:
             cursor = self._conn.execute(
                 """
-                SELECT audit_id, conversation_id, content_hash,
-                       prev_record_hash, record_hash, decision,
-                       risk_score, findings_json
+                SELECT audit_id, conversation_id, agent_id, channel,
+                       content_hash, prev_record_hash, record_hash,
+                       evaluated_at, risk_score, severity, decision, is_safe,
+                       findings_json, invariants_json, metadata_json, warnings_json
                 FROM audit_records ORDER BY seq_id ASC
                 """
             )
@@ -430,10 +459,18 @@ class SQLiteAuditStore:
                         prev_record_hash=row["prev_record_hash"],
                         audit_id=row["audit_id"],
                         conversation_id=row["conversation_id"],
+                        agent_id=row["agent_id"],
+                        channel=row["channel"],
                         content_hash=row["content_hash"],
-                        decision=row["decision"],
+                        evaluated_at=row["evaluated_at"],
                         risk_score=row["risk_score"],
+                        severity=row["severity"],
+                        decision=row["decision"],
+                        is_safe=row["is_safe"],
                         findings_json=row["findings_json"],
+                        invariants_json=row["invariants_json"],
+                        metadata_json=row["metadata_json"],
+                        warnings_json=row["warnings_json"],
                     )
                     if recomputed != row["record_hash"]:
                         return False, idx
@@ -443,13 +480,15 @@ class SQLiteAuditStore:
 
 
 def export_records_to_json_string(records: Iterable[AuditRecord]) -> str:
-    """Serialize audit records into formatted JSON."""
-    payload = [rec.model_dump(mode="json") for rec in records]
+    """Serialize sanitized audit records into formatted JSON."""
+    payload = [
+        _sanitize_record_for_storage(rec).model_dump(mode="json") for rec in records
+    ]
     return json.dumps(payload, indent=2)
 
 
 def export_records_to_csv_string(records: Iterable[AuditRecord]) -> str:
-    """Serialize audit records into a flat CSV report."""
+    """Serialize sanitized audit records into a flat CSV report."""
     output = io.StringIO()
     fieldnames = [
         "audit_id",
@@ -470,7 +509,8 @@ def export_records_to_csv_string(records: Iterable[AuditRecord]) -> str:
     ]
     writer = csv.DictWriter(output, fieldnames=fieldnames)
     writer.writeheader()
-    for rec in records:
+    for raw_rec in records:
+        rec = _sanitize_record_for_storage(raw_rec)
         writer.writerow(
             {
                 "audit_id": rec.audit_id,
@@ -488,8 +528,8 @@ def export_records_to_csv_string(records: Iterable[AuditRecord]) -> str:
                 "policy_categories": ";".join(
                     sorted({f.policy_category for f in rec.findings})
                 ),
-                "evidence_summary": " | ".join(
-                    f"{f.rule_id}: {f.evidence}" for f in rec.findings
+                "evidence_summary": redact_sensitive_text(
+                    " | ".join(f"{f.rule_id}: {f.evidence}" for f in rec.findings)
                 ),
                 "record_hash": rec.record_hash,
             }

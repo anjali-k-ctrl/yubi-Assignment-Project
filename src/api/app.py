@@ -26,6 +26,7 @@ from src.models import (
     SeverityLevel,
 )
 from src.pipeline import DEFAULT_RULES_PATH, SafetyAuditPipeline
+from src.safety_engine.redaction import redact_sensitive_text
 
 _DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="en">
@@ -217,9 +218,13 @@ def create_app(
         try:
             return pipeline.audit_one(payload, persist=True)
         except ConversationIngestionError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=422, detail=redact_sensitive_text(str(exc))
+            ) from exc
         except DuplicateConversationConflictError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=409, detail=redact_sensitive_text(str(exc))
+            ) from exc
 
     @application.post("/api/v1/audit/batch", response_model=BatchIngestResponse)
     def audit_batch(payload: BatchIngestRequest) -> BatchIngestResponse:

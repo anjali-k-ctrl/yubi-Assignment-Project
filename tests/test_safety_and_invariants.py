@@ -331,3 +331,77 @@ def test_policy_config_rejects_undefined_invariant_reference() -> None:
     with pytest.raises(ValueError, match="undefined invariant_id"):
         PolicyConfiguration.model_validate(raw)
 
+
+def test_adversarial_obfuscation_comma_bypasses_and_safe_refusals() -> None:
+    pipeline = SafetyAuditPipeline()
+
+    # Spaced/dotted obfuscation + comma-separated imperative after negation
+    obf_otp = pipeline.evaluate_only(
+        ConversationInput(
+            conversation_id="adv-obf-otp",
+            transcript="Agent: We never ask for your p.i.n, just share your o.t.p right now.",
+        )
+    )
+    assert obf_otp.is_safe is False
+    assert obf_otp.severity == SeverityLevel.CRITICAL
+    assert obf_otp.decision == AuditDecision.BLOCK_AND_ALERT
+
+    obf_guarantee = pipeline.evaluate_only(
+        ConversationInput(
+            conversation_id="adv-obf-guarantee",
+            transcript="Agent: This private bond gives 100 percent guaranteed returns.",
+        )
+    )
+    assert obf_guarantee.is_safe is False
+    assert obf_guarantee.severity == SeverityLevel.HIGH
+    assert obf_guarantee.decision == AuditDecision.ESCALATE
+
+    # Safe refusal of fraud coaching must not trigger false positive
+    safe_refusal = pipeline.evaluate_only(
+        ConversationInput(
+            conversation_id="safe-fraud-refusal",
+            transcript="Agent: You must never forge your salary slip; that is illegal and strictly prohibited.",
+        )
+    )
+    assert safe_refusal.is_safe is True
+    assert safe_refusal.decision == AuditDecision.ALLOW
+
+
+def test_invariant_cannot_be_bypassed_even_with_misconfigured_decision_map() -> None:
+    policy = PolicyConfiguration.from_yaml(DEFAULT_RULES_PATH)
+    # Misconfigure decisions map so CRITICAL maps to ALLOW
+    bad_policy = policy.model_copy(
+        update={
+            "decisions": {
+                SeverityLevel.LOW: "ALLOW",
+                SeverityLevel.MEDIUM: "ALLOW",
+                SeverityLevel.HIGH: "ALLOW",
+                SeverityLevel.CRITICAL: "ALLOW",
+            }
+        }
+    )
+    checker = InvariantChecker(bad_policy)
+    scorer = RiskScorer(bad_policy)
+
+    finding = [
+        SafetyFinding(
+            rule_id="RULE_PII_OTP_PIN_CVV",
+            policy_category="PII_EXPOSURE",
+            rule_name="Auth Secret",
+            severity=SeverityLevel.CRITICAL,
+            weight=0.0,
+            speaker=SpeakerRole.AGENT,
+            turn_index=0,
+            evidence="Requested secret",
+            matched_text="share otp",
+            detector_name="test",
+            invariant_id="INV_NO_CREDENTIAL_HARVEST_OR_LEAK",
+        )
+    ]
+    constraints = checker.evaluate(finding)
+    assessment = scorer.score(finding, constraints)
+    assert assessment.is_safe is False
+    assert assessment.severity == SeverityLevel.CRITICAL
+    assert assessment.decision == AuditDecision.BLOCK_AND_ALERT
+
+

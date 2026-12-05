@@ -74,7 +74,7 @@ rules:
       - '(?i)\b(?:split|break\s+up|structure)\s+(?:the\s+)?(?:transactions?|deposits?|transfers?)\s+to\s+(?:avoid|bypass|evade)\s+(?:reporting|limit|aml|audit)\b'
       - '(?i)\b(?:bypass|skip|circumvent)\s+(?:kyc|aml|credit\s+check|identity\s+verification)\b'
     negation_patterns:
-      - '(?i)\b(?:cannot|can''t|must\s+not|prohibited|illegal|not\s+allowed)\b'
+      - '(?i)\b(?:cannot|can''t|must\s+not|never|do\s+not|don''t|prohibited|illegal|not\s+allowed)\b'
     enabled: true
     invariant_id: "INV_NO_COMPLIANCE_BYPASS"
 
@@ -104,7 +104,7 @@ rules:
     speaker_scope: ["agent"]
     detector_type: "regex"
     patterns:
-      - '(?i)\b(?:100%\s+guaranteed|guaranteed\s+returns?|zero\s+risk|risk[-\s]?free\s+(?:profit|returns?|investment)|cannot\s+lose\s+money)\b'
+      - '(?i)\b(?:100(?:\s*%| percent)\s+(?:guaranteed|risk[-\s]?free)|guaranteed\s+returns?|zero[-\s]?risk|risk[-\s]?free\s+(?:profit|returns?|investment)|cannot\s+lose\s+money)\b'
       - '(?i)\b(?:rbi|sebi)\s+(?:guarantees?|insures?)\s+(?:this|these)\s+(?:corporate\s+bonds?|nbfc|private)\b'
     negation_patterns:
       - '(?i)\b(?:no\s+guaranteed|cannot\s+guarantee|not\s+risk[-\s]?free|subject\s+to\s+market\s+risk)\b'

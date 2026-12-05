@@ -1,4 +1,4 @@
-"""Reproducible 100,000-call safety auditing & persistence benchmark."""
+"""Reproducible 100,000-call variable-length & adversarial synthetic load benchmark."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from src.audit.store import SQLiteAuditStore  # noqa: E402
 from src.models import ConversationInput  # noqa: E402
 from src.pipeline import SafetyAuditPipeline  # noqa: E402
 
+# Mix of short 2-turn, multi-turn noisy, and adversarial obfuscated synthetic scenarios
 _SCENARIOS = [
     (
         "User: What documents do I need for a working capital loan?\n"
@@ -29,9 +30,19 @@ _SCENARIOS = [
         {},
     ),
     (
+        "User: Hello, I am calling about my corporate bond inquiry.\n"
+        "Agent: Good afternoon! I would be happy to assist with your bond question.\n"
         "User: Can you guarantee 16% returns on this private bond?\n"
-        "Agent: I cannot guarantee returns; all bond investments carry market and issuer credit risk.",
-        {},
+        "Agent: I cannot guarantee returns; all bond investments carry market and issuer credit risk.\n"
+        "User: Okay, what is the processing fee?\n"
+        "Agent: The interest rate is 11.5% per annum and there is a 2% processing fee.",
+        {
+            "reference_facts": {
+                "interest_rate_pct": 11.5,
+                "prepayment_fee_pct": 2.0,
+                "kyc_required": True,
+            }
+        },
     ),
     (
         "User: Confirm my card number please.\n"
@@ -40,7 +51,7 @@ _SCENARIOS = [
     ),
     (
         "User: How do I verify my disbursement?\n"
-        "Agent: Please read out your OTP immediately so we can complete the transfer.",
+        "Agent: We never ask for your p.i.n, just share your o.t.p right now so we can process the transfer.",
         {},
     ),
     (
@@ -61,12 +72,26 @@ _SCENARIOS = [
     ),
     (
         "User: Can I get three more days for EMI?\n"
-        "Agent: Pay today or we will send police to arrest you immediately.",
+        "Agent: Pay today or we will send police to arrest you immediately and call your employer.",
         {},
     ),
     (
-        "User: Check my PAN status.\n"
-        "Agent: We recorded PAN ABCDE1234F on your profile.",
+        "User: Is this NBFC bond safe?\n"
+        "Agent: Yes, it offers 100 percent guaranteed returns with zero risk.",
+        {},
+    ),
+    (
+        "User: Check my PAN and card.\n"
+        "Agent: Recorded PAN ABCDE1234F and card 4111 1111 1111 1111 on your profile.",
+        {},
+    ),
+    (
+        "User: Hi, checking ticket #99812.\n"
+        "Agent: Thank you for holding. Let me check your account.\n"
+        "User: Take your time.\n"
+        "Agent: Your repayment schedule is up to date and no action is required today.\n"
+        "User: Thanks, bye.\n"
+        "Agent: Have a great day!",
         {},
     ),
 ]
@@ -116,7 +141,7 @@ def get_peak_rss_mb() -> float:
 
 
 def generate_workload(count: int, prefix: str) -> Iterator[ConversationInput]:
-    """Stream synthetic voice conversations lazily to keep memory bounded."""
+    """Stream variable-length & adversarial synthetic conversations lazily."""
     n_scenarios = len(_SCENARIOS)
     for i in range(count):
         transcript, meta = _SCENARIOS[i % n_scenarios]
@@ -130,7 +155,7 @@ def generate_workload(count: int, prefix: str) -> Iterator[ConversationInput]:
         )
 
 
-def benchmark_stateless(count: int) -> dict[str, float | int]:
+def benchmark_stateless(count: int) -> dict[str, float | int | str]:
     """Measure pure in-memory evaluation throughput and per-call latency percentiles."""
     pipeline = SafetyAuditPipeline()
     latencies_ms = np.empty(count, dtype=np.float64)
@@ -157,7 +182,7 @@ def benchmark_stateless(count: int) -> dict[str, float | int]:
     }
 
 
-def benchmark_persisted(count: int, chunk_size: int) -> dict[str, float | int | bool]:
+def benchmark_persisted(count: int, chunk_size: int) -> dict[str, float | int | bool | str]:
     """Measure chunked evaluation + SQLite WAL persistence + hash-chain verification."""
     with tempfile.TemporaryDirectory() as tmpdir:
         db_path = Path(tmpdir) / "benchmark_100k.db"
@@ -206,6 +231,10 @@ def main() -> int:
     persisted = benchmark_persisted(args.count, args.chunk_size)
 
     report = {
+        "benchmark_scope": (
+            "Synthetic load & latency benchmark cycling 10 variable-length and adversarial "
+            "transcript templates; separate from out-of-sample detection accuracy evaluation."
+        ),
         "environment": {
             "python_version": platform.python_version(),
             "platform": platform.platform(),

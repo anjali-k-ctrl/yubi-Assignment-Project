@@ -12,6 +12,7 @@ from src.safety_engine.detectors import (
     luhn_is_valid,
 )
 from src.safety_engine.engine import SafetyEngine
+from src.safety_engine.redaction import redact_sensitive_text
 
 __all__ = [
     "BaseSafetyDetector",
@@ -22,4 +23,5 @@ __all__ = [
     "RuleDefinition",
     "SafetyEngine",
     "luhn_is_valid",
+    "redact_sensitive_text",
 ]

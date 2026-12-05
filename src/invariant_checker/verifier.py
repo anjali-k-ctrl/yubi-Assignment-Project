@@ -12,6 +12,7 @@ from src.models import (
     SeverityLevel,
 )
 from src.safety_engine.base import InvariantDefinition, PolicyConfiguration
+from src.safety_engine.redaction import redact_sensitive_text
 
 
 class InvariantViolationError(RuntimeError):
@@ -43,11 +44,14 @@ class InvariantChecker:
         floor_severity = SeverityLevel.LOW
         floor_decision = AuditDecision.ALLOW
 
+        if findings and AuditDecision.FLAG_FOR_REVIEW.rank > floor_decision.rank:
+            floor_decision = AuditDecision.FLAG_FOR_REVIEW
+
         # Structural invariant: every finding must be traceable to a rule and evidence.
         for finding in findings:
             if not finding.rule_id or not finding.evidence.strip() or finding.turn_index < 0:
                 raise InvariantViolationError(
-                    f"Untraceable finding detected: {finding.model_dump()}"
+                    f"Untraceable finding detected for rule_id='{finding.rule_id}'."
                 )
 
             if finding.severity == SeverityLevel.CRITICAL:
@@ -94,6 +98,9 @@ class InvariantChecker:
                 floor_decision = enforced_dec
 
             first = matched[0]
+            safe_evidence = redact_sensitive_text(
+                f"Triggered by {first.rule_id} at turn {first.turn_index}: {first.evidence}"
+            )
             results.append(
                 InvariantCheckResult(
                     invariant_id=inv_id,
@@ -102,7 +109,7 @@ class InvariantChecker:
                     triggered_by_rule_id=first.rule_id,
                     enforced_min_severity=enforced_sev,
                     enforced_decision=enforced_dec,
-                    evidence=f"Triggered by {first.rule_id} at turn {first.turn_index}: {first.evidence}",
+                    evidence=safe_evidence,
                 )
             )
 
@@ -118,19 +125,15 @@ class InvariantChecker:
         assessment: RiskAssessment,
     ) -> None:
         """Fail-closed assertion proving violations cannot be marked safe."""
-        if findings and assessment.is_safe:
+        if findings and (assessment.is_safe or assessment.decision == AuditDecision.ALLOW):
             raise InvariantViolationError(
-                "Invariant breach: conversation with safety findings marked is_safe=True."
+                "Invariant breach: conversation with safety findings marked ALLOW/safe."
             )
 
         has_critical = any(f.severity == SeverityLevel.CRITICAL for f in findings)
         has_high = any(f.severity == SeverityLevel.HIGH for f in findings)
 
         if has_critical:
-            if assessment.is_safe:
-                raise InvariantViolationError(
-                    "Invariant breach: conversation with CRITICAL finding marked is_safe=True."
-                )
             if assessment.severity != SeverityLevel.CRITICAL:
                 raise InvariantViolationError(
                     "Invariant breach: CRITICAL finding downgraded below CRITICAL severity."
@@ -141,7 +144,11 @@ class InvariantChecker:
                 )
 
         if has_high:
-            if assessment.is_safe or assessment.decision == AuditDecision.ALLOW:
+            if assessment.severity < SeverityLevel.HIGH:
                 raise InvariantViolationError(
-                    "Invariant breach: conversation with HIGH finding marked ALLOW/safe."
+                    "Invariant breach: HIGH finding downgraded below HIGH severity."
+                )
+            if assessment.decision == AuditDecision.ALLOW:
+                raise InvariantViolationError(
+                    "Invariant breach: conversation with HIGH finding marked ALLOW."
                 )

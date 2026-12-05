@@ -15,6 +15,7 @@ from src.models import (
     SpeakerRole,
     TranscriptTurn,
 )
+from src.safety_engine.redaction import redact_sensitive_text
 
 _SPEAKER_PREFIX_RE = re.compile(
     r"^\s*(user|customer|caller|client|agent|assistant|bot|ai|system)\s*:\s*(.+)$",
@@ -191,7 +192,12 @@ class ConversationIngestor:
                 normalized.append(self.ingest(item))
             except Exception as exc:  # noqa: BLE001
                 conv_id = getattr(item, "conversation_id", f"index-{idx}")
-                errors.append({"conversation_id": str(conv_id), "error": str(exc)})
+                errors.append(
+                    {
+                        "conversation_id": str(conv_id),
+                        "error": redact_sensitive_text(str(exc)),
+                    }
+                )
         return normalized, errors
 
 

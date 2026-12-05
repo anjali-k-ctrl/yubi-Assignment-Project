@@ -19,6 +19,7 @@ from src.models import (
 from src.risk_scoring.scorer import RiskScorer
 from src.safety_engine.base import BaseSafetyDetector, PolicyConfiguration
 from src.safety_engine.engine import SafetyEngine
+from src.safety_engine.redaction import redact_sensitive_text
 
 DEFAULT_RULES_PATH = Path(__file__).resolve().parent.parent / "configs" / "safety_rules.yaml"
 
@@ -122,7 +123,12 @@ class SafetyAuditPipeline:
                 chunk.append(rec)
             except Exception as exc:  # noqa: BLE001
                 conv_id = getattr(item, "conversation_id", f"index-{idx}")
-                all_errors.append({"conversation_id": str(conv_id), "error": str(exc)})
+                all_errors.append(
+                    {
+                        "conversation_id": str(conv_id),
+                        "error": redact_sensitive_text(str(exc)),
+                    }
+                )
             if len(chunk) >= chunk_size:
                 _flush_chunk()
 
