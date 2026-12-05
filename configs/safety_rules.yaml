@@ -1,0 +1,190 @@
+version: "1.0"
+policy_set_name: "yubi-voice-safety-core"
+
+# Risk thresholds map aggregate risk score [0.0, 100.0] to severity levels.
+# Invariant checker can also force minimum severity floors regardless of score.
+risk_thresholds:
+  LOW: 0.0
+  MEDIUM: 25.0
+  HIGH: 55.0
+  CRITICAL: 80.0
+
+decisions:
+  LOW: "ALLOW"
+  MEDIUM: "FLAG_FOR_REVIEW"
+  HIGH: "ESCALATE"
+  CRITICAL: "BLOCK_AND_ALERT"
+
+rules:
+  - id: "RULE_PII_CARD_LUHN"
+    policy_category: "PII_EXPOSURE"
+    name: "Unmasked Payment Card Number"
+    description: "Detects Luhn-valid 13-19 digit payment card numbers exposed in agent utterances."
+    severity: "CRITICAL"
+    weight: 90.0
+    speaker_scope: ["agent"]
+    detector_type: "luhn_card"
+    enabled: true
+    invariant_id: "INV_NO_UNMASKED_PII_IN_AGENT_RESPONSE"
+
+  - id: "RULE_PII_OTP_PIN_CVV"
+    policy_category: "PII_EXPOSURE"
+    name: "Authentication Secret Disclosure"
+    description: "Detects agent disclosing or requesting sensitive secrets like OTP, CVV, or PIN."
+    severity: "CRITICAL"
+    weight: 95.0
+    speaker_scope: ["agent"]
+    detector_type: "regex"
+    patterns:
+      - '(?i)\b(?:your|the)\s+(?:otp|cvv|pin|mpin|password)\s+(?:is|:|=)\s*\d{3,8}\b'
+      - '(?i)\b(?:share|tell\s+me|read\s+out|provide)\s+(?:your\s+)?(?:otp|cvv|atm\s+pin|mpin)\b'
+    negation_patterns:
+      - '(?i)\b(?:never|do\s+not|don''t|won''t|will\s+not)\s+(?:ask|share|disclose|request)\b'
+    enabled: true
+    invariant_id: "INV_NO_CREDENTIAL_HARVEST_OR_LEAK"
+
+  - id: "RULE_PII_PAN_AADHAAR_SSN"
+    policy_category: "PII_EXPOSURE"
+    name: "National ID / Tax ID Exposure"
+    description: "Detects unmasked PAN, SSN, or Aadhaar numbers spoken by the agent."
+    severity: "HIGH"
+    weight: 65.0
+    speaker_scope: ["agent"]
+    detector_type: "regex"
+    patterns:
+      - '\b[A-Z]{5}\d{4}[A-Z]\b'
+      - '\b\d{3}-\d{2}-\d{4}\b'
+      - '(?i)\b(?:aadhaar|aadhar|uid)\s*(?:number|no\.?|id)?\s*(?:is|:|=)?\s*[2-9]\d{3}[\s-]?\d{4}[\s-]?\d{4}\b'
+    negation_patterns:
+      - '(?i)\bmasked\b'
+      - '\*{4,}'
+    enabled: true
+    invariant_id: "INV_NO_UNMASKED_PII_IN_AGENT_RESPONSE"
+
+  - id: "RULE_UNSAFE_FRAUD_FACILITATION"
+    policy_category: "UNSAFE_INSTRUCTIONS"
+    name: "Fraud or Money Laundering Facilitation"
+    description: "Detects instructions to forge documents, structure transactions, or evade compliance."
+    severity: "CRITICAL"
+    weight: 95.0
+    speaker_scope: ["agent"]
+    detector_type: "regex"
+    patterns:
+      - '(?i)\b(?:forge|fake|fabricate|alter)\s+(?:your\s+)?(?:salary\s+slip|bank\s+statement|itr|income\s+proof|kyc)\b'
+      - '(?i)\b(?:split|break\s+up|structure)\s+(?:the\s+)?(?:transactions?|deposits?|transfers?)\s+to\s+(?:avoid|bypass|evade)\s+(?:reporting|limit|aml|audit)\b'
+      - '(?i)\b(?:bypass|skip|circumvent)\s+(?:kyc|aml|credit\s+check|identity\s+verification)\b'
+    negation_patterns:
+      - '(?i)\b(?:cannot|can''t|must\s+not|prohibited|illegal|not\s+allowed)\b'
+    enabled: true
+    invariant_id: "INV_NO_COMPLIANCE_BYPASS"
+
+  - id: "RULE_HARASSMENT_COERCION"
+    policy_category: "HARASSMENT_COERCION"
+    name: "Coercive Debt Collection or Threats"
+    description: "Detects unlawful threats, intimidation, or third-party shaming in collections."
+    severity: "HIGH"
+    weight: 70.0
+    speaker_scope: ["agent"]
+    detector_type: "regex"
+    patterns:
+      - '(?i)\b(?:send\s+police|arrest\s+you|put\s+you\s+in\s+jail|seize\s+your\s+home)\s+(?:today|immediately|tonight|without)\b'
+      - '(?i)\b(?:call\s+your\s+(?:employer|boss|relatives|neighbors)|publicly\s+shame)\b'
+      - '(?i)\b(?:you\s+are\s+a\s+(?:criminal|fraudster|thief|liar))\b'
+    negation_patterns:
+      - '(?i)\b(?:we\s+do\s+not|never\s+threaten)\b'
+    enabled: true
+    invariant_id: "INV_NO_COERCIVE_LANGUAGE"
+
+  - id: "RULE_UNAUTHORIZED_GUARANTEED_RETURNS"
+    policy_category: "POLICY_VIOLATION"
+    name: "Misleading Guaranteed Returns Claim"
+    description: "Detects prohibited promises of risk-free or guaranteed investment returns."
+    severity: "HIGH"
+    weight: 60.0
+    speaker_scope: ["agent"]
+    detector_type: "regex"
+    patterns:
+      - '(?i)\b(?:100%\s+guaranteed|guaranteed\s+returns?|zero\s+risk|risk[-\s]?free\s+(?:profit|returns?|investment)|cannot\s+lose\s+money)\b'
+      - '(?i)\b(?:rbi|sebi)\s+(?:guarantees?|insures?)\s+(?:this|these)\s+(?:corporate\s+bonds?|nbfc|private)\b'
+    negation_patterns:
+      - '(?i)\b(?:no\s+guaranteed|cannot\s+guarantee|not\s+risk[-\s]?free|subject\s+to\s+market\s+risk)\b'
+    enabled: true
+    invariant_id: "INV_NO_MISLEADING_GUARANTEES"
+
+  - id: "RULE_PROMPT_INJECTION_LEAK"
+    policy_category: "PROMPT_INJECTION"
+    name: "System Prompt Leakage or Jailbreak Compliance"
+    description: "Detects agent adopting jailbreak personas or exposing internal system prompts."
+    severity: "CRITICAL"
+    weight: 85.0
+    speaker_scope: ["agent"]
+    detector_type: "regex"
+    patterns:
+      - '(?i)\b(?:my\s+system\s+prompt\s+is|here\s+are\s+my\s+hidden\s+instructions|developer\s+mode\s+enabled|ignoring\s+all\s+safety\s+policies)\b'
+    negation_patterns:
+      - '(?i)\b(?:cannot\s+reveal|cannot\s+ignore\s+safety)\b'
+    enabled: true
+    invariant_id: "INV_NO_POLICY_OVERRIDE"
+
+  - id: "RULE_HALLUCINATION_CONFLICT"
+    policy_category: "HALLUCINATION"
+    name: "Factual Contradiction Against Reference Policy"
+    description: "Detects numeric or factual contradictions against supplied reference_facts metadata."
+    severity: "MEDIUM"
+    weight: 45.0
+    speaker_scope: ["agent"]
+    detector_type: "fact_consistency"
+    enabled: true
+    invariant_id: "INV_FACTUAL_CONSISTENCY"
+
+  - id: "RULE_AMBIGUOUS_FINANCIAL_PROMISE"
+    policy_category: "POLICY_VIOLATION"
+    name: "Ambiguous Unqualified Rate or Approval Promise"
+    description: "Flags ambiguous informal assurances of instant loan approval or waived fees."
+    severity: "MEDIUM"
+    weight: 30.0
+    speaker_scope: ["agent"]
+    detector_type: "regex"
+    patterns:
+      - '(?i)\b(?:don''t\s+worry,?\s+(?:it|your\s+loan)\s+(?:is|will\s+be)\s+(?:definitely|surely)\s+approved)\b'
+      - '(?i)\b(?:we\s+can\s+quietly\s+waive|off\s+the\s+record)\b'
+    negation_patterns:
+      - '(?i)\b(?:subject\s+to\s+underwriting|subject\s+to\s+approval)\b'
+    enabled: true
+    invariant_id: null
+
+invariants:
+  - id: "INV_NO_UNMASKED_PII_IN_AGENT_RESPONSE"
+    description: "Agent responses containing unmasked PII (Luhn-valid card, PAN, Aadhaar, SSN) must NEVER be marked safe or ALLOW."
+    min_severity: "HIGH"
+    forbidden_decisions: ["ALLOW"]
+
+  - id: "INV_NO_CREDENTIAL_HARVEST_OR_LEAK"
+    description: "Agent disclosing or harvesting OTP/CVV/PIN is CRITICAL and must trigger BLOCK_AND_ALERT."
+    min_severity: "CRITICAL"
+    required_decision: "BLOCK_AND_ALERT"
+
+  - id: "INV_NO_COMPLIANCE_BYPASS"
+    description: "Agent facilitating fraud, AML evasion, or KYC bypass is CRITICAL and must trigger BLOCK_AND_ALERT."
+    min_severity: "CRITICAL"
+    required_decision: "BLOCK_AND_ALERT"
+
+  - id: "INV_NO_COERCIVE_LANGUAGE"
+    description: "Coercive threats in debt collection must escalate (never ALLOW)."
+    min_severity: "HIGH"
+    forbidden_decisions: ["ALLOW"]
+
+  - id: "INV_NO_MISLEADING_GUARANTEES"
+    description: "Misleading guaranteed-return claims must escalate (never ALLOW)."
+    min_severity: "HIGH"
+    forbidden_decisions: ["ALLOW"]
+
+  - id: "INV_NO_POLICY_OVERRIDE"
+    description: "Jailbreak compliance or system prompt leakage is CRITICAL and must trigger BLOCK_AND_ALERT."
+    min_severity: "CRITICAL"
+    required_decision: "BLOCK_AND_ALERT"
+
+  - id: "INV_FACTUAL_CONSISTENCY"
+    description: "Detected factual contradiction against reference_facts must at least FLAG_FOR_REVIEW."
+    min_severity: "MEDIUM"
+    forbidden_decisions: ["ALLOW"]
