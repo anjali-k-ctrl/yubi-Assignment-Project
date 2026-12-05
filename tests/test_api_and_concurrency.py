@@ -80,3 +80,30 @@ def test_concurrent_api_requests_preserve_chain_integrity(tmp_path: Path) -> Non
         assert analytics["chain_valid"] is True
         # Indices 0, 3, 6, ..., 39 -> 14 unsafe calls
         assert analytics["violated_calls"] == 14
+
+
+def test_api_batch_partial_errors_and_query_validation(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "api_batch_edge.db")
+    with TestClient(app) as client:
+        batch_res = client.post(
+            "/api/v1/audit/batch",
+            json={
+                "persist": True,
+                "conversations": [
+                    {"conversation_id": "b-ok", "transcript": "Agent: Standard KYC applies."},
+                    {"conversation_id": "b-bad", "transcript": "   "},
+                    {"conversation_id": "b-ok", "transcript": "Agent: Standard KYC applies."},
+                ],
+            },
+        )
+        assert batch_res.status_code == 200
+        body = batch_res.json()
+        assert body["total_submitted"] == 3
+        assert body["processed"] == 1
+        assert body["deduplicated"] == 1
+        assert body["failed"] == 1
+
+        assert client.get("/api/v1/audits/b-ok").status_code == 200
+        assert client.get("/api/v1/audits/missing-id").status_code == 404
+        assert client.get("/api/v1/audits?severity=INVALID").status_code == 422
+

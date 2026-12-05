@@ -23,6 +23,7 @@ from src.models import (
     BatchIngestRequest,
     BatchIngestResponse,
     ConversationInput,
+    SeverityLevel,
 )
 from src.pipeline import DEFAULT_RULES_PATH, SafetyAuditPipeline
 
@@ -232,9 +233,13 @@ def create_app(
     def list_audits(
         limit: int = Query(default=100, ge=1, le=1000),
         offset: int = Query(default=0, ge=0),
-        severity: Optional[str] = Query(default=None),
+        severity: Optional[SeverityLevel] = Query(default=None),
     ) -> list[AuditRecord]:
-        return store.list_records(limit=limit, offset=offset, severity=severity)
+        return store.list_records(
+            limit=limit,
+            offset=offset,
+            severity=severity.value if severity else None,
+        )
 
     @application.get("/api/v1/audits/{conversation_id}", response_model=AuditRecord)
     def get_audit(conversation_id: str) -> AuditRecord:
@@ -248,8 +253,7 @@ def create_app(
 
     @application.get("/api/v1/analytics")
     def get_analytics() -> dict[str, Any]:
-        records = store.iter_all_records()
-        summary = AnalyticsAggregator.summarize(records)
+        summary = AnalyticsAggregator.summarize(store.iter_records_stream())
         chain_ok, _ = store.verify_chain_integrity()
         summary["chain_valid"] = chain_ok
         return summary
@@ -271,7 +275,7 @@ def create_app(
     def export_report(
         format: str = Query(default="json", pattern="^(json|csv)$"),
     ) -> Response:
-        records = store.iter_all_records()
+        records = store.iter_records_stream()
         if format == "csv":
             csv_body = export_records_to_csv_string(records)
             return Response(

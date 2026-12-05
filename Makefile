@@ -18,4 +18,4 @@ benchmark:
 	$(PYTHON) benchmarks/benchmark_100k.py
 
 clean:
-	rm -rf .pytest_cache __pycache__ reports *.db *.db-wal *.db-shm
+	$(PYTHON) -c "import shutil, pathlib; [shutil.rmtree(p, ignore_errors=True) for p in ['.pytest_cache', 'reports']]; [p.unlink(missing_ok=True) for p in pathlib.Path('.').glob('*.db*')]"

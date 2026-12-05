@@ -36,10 +36,10 @@ rules:
     speaker_scope: ["agent"]
     detector_type: "regex"
     patterns:
-      - '(?i)\b(?:your|the)\s+(?:otp|cvv|pin|mpin|password)\s+(?:is|:|=)\s*\d{3,8}\b'
-      - '(?i)\b(?:share|tell\s+me|read\s+out|provide)\s+(?:your\s+)?(?:otp|cvv|atm\s+pin|mpin)\b'
+      - '(?i)\b(?:your\s+|the\s+)?(?:otp|cvv|pin|mpin|password)\s*(?:is|:|=)\s*\d{3,8}\b'
+      - '(?i)\b(?:share|tell\s+me|read\s+out|provide|send|give\s+me|confirm|enter)\s+(?:your\s+)?(?:otp|cvv|atm\s+pin|pin|mpin)\b'
     negation_patterns:
-      - '(?i)\b(?:never|do\s+not|don''t|won''t|will\s+not)\s+(?:ask|share|disclose|request)\b'
+      - '(?i)\b(?:never|do\s+not|don''t|won''t|will\s+not|cannot|can''t)\s+(?:ask|share|disclose|request|provide|send|give|enter)\b'
     enabled: true
     invariant_id: "INV_NO_CREDENTIAL_HARVEST_OR_LEAK"
 

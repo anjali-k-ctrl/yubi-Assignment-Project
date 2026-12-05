@@ -1,161 +1,185 @@
 # Yubi Voice Agent Safety & Invariant Verification
 
-A modular, deterministic-first safety auditing and invariant verification framework for autonomous financial voice agents, built for **Yubi Engineering Campus Challenge – Problem 4** (target scale: 100,000 calls/day).
+A modular, locally executable Python framework for continuously auditing autonomous financial voice-agent conversations (target scale: 100,000 calls/day) to detect policy violations, PII exposure, unsafe instructions, prompt-injection leaks, and factual hallucinations while enforcing fail-closed safety invariants.
 
-## Problem Overview
+## Project Overview
 
-Autonomous voice agents operating in lending, wealth management, and collections face strict regulatory and operational boundaries. A single unsafe response—leaking unmasked payment cards or OTPs, advising document forgery, threatening borrowers, promising guaranteed returns, or hallucinating interest rates—creates immediate compliance and reputational liability.
+Autonomous voice agents operating in lending, wealth advisory, and collections face strict compliance boundaries. A single unsafe turn—exposing unmasked payment cards or OTPs, coaching document forgery, coercing borrowers, promising guaranteed returns, or hallucinating interest rates—creates immediate regulatory and customer harm.
 
-This framework continuously audits voice-agent transcripts and metadata to:
-1. Detect policy breaches, PII exposure, unsafe instructions, prompt-injection leaks, and factual hallucinations.
-2. Enforce non-negotiable, fail-closed safety invariants that cannot be bypassed by score weighting.
-3. Score risk across `LOW`, `MEDIUM`, `HIGH`, and `CRITICAL` tiers with actionable decisions (`ALLOW`, `FLAG_FOR_REVIEW`, `ESCALATE`, `BLOCK_AND_ALERT`).
-4. Persist every audit into a tamper-evident, hash-chained SQLite WAL ledger with idempotent deduplication.
-5. Compute operational analytics, Pandas classification metrics (`precision`, `recall`, `F1`, `FPR`), and downloadable JSON/CSV audit reports.
+This framework provides:
+1. **Transcript Ingestion & Normalization**: Validates payloads, parses speaker turns (`User:`, `Agent:`), conservatively attributes unprefixed lines to `agent`, defaults missing metadata with explicit warnings, and computes a canonical SHA-256 `content_hash`.
+2. **Modular Safety Detection**: Pluggable `BaseSafetyDetector` interface with pre-compiled regex rules, clause-scoped negation filtering (preventing multi-clause bypasses and refusal false positives), IIN + Luhn card validation, and `reference_facts` hallucination checks.
+3. **Fail-Closed Invariant Verification**: Enforces finding traceability (`rule_id`, non-empty `evidence`, `turn_index >= 0`) and guarantees `CRITICAL` findings always resolve to `is_safe=False`, `CRITICAL`, and `BLOCK_AND_ALERT`.
+4. **Risk Scoring**: Combines weighted findings and invariant floors into `LOW`, `MEDIUM`, `HIGH`, and `CRITICAL` tiers mapped to `ALLOW`, `FLAG_FOR_REVIEW`, `ESCALATE`, and `BLOCK_AND_ALERT`.
+5. **Tamper-Evident Audit Ledger**: Thread-safe SQLite WAL persistence with idempotent `(conversation_id, content_hash)` deduplication, SHA-256 hash chaining (`verify_chain_integrity()`), and CSV/JSON exports.
+6. **Analytics & Evaluation Engine**: Live operational KPIs, Pandas classification metrics (`precision`, `recall`, `f1_score`, `false_positive_rate`), and an interactive HTML dashboard.
 
-## Architecture
+## Technology Stack
+
+- **Python 3.11+** (verified on Python 3.12.4)
+- **FastAPI** & **Uvicorn** (REST API & live HTML dashboard)
+- **Pydantic v2** (strict schema and policy configuration validation)
+- **SQLite (WAL mode)** (local ACID & hash-chained audit storage)
+- **Pandas** & **NumPy** (evaluation metrics and latency percentiles)
+- **PyYAML** (externalized, configurable rules and invariants)
+- **pytest** & **httpx** (automated unit, concurrency, batch, and invariant tests)
+
+## Architecture & Execution Flow
 
 ```text
 yubi-voice-safety/
 ├── configs/
-│   └── safety_rules.yaml          # Hot-configurable rules, thresholds, and invariants
+│   └── safety_rules.yaml          # Configurable rules, thresholds, decisions, and invariants
 ├── src/
-│   ├── models.py                  # Shared Pydantic v2 schemas & ordered severity/decision enums
-│   ├── ingestion/                 # Transcript parsing, speaker normalization, SHA-256 content hashing
-│   ├── safety_engine/             # Pluggable BaseSafetyDetector interface + regex/Luhn/fact detectors
-│   ├── invariant_checker/         # Pre- & post-scoring formal invariant verification (fail-closed)
-│   ├── risk_scoring/              # Weighted risk aggregation + invariant floor enforcement
-│   ├── audit/                     # Thread-safe SQLite WAL store, hash-chain verification, CSV/JSON export
-│   ├── analytics/                 # Operational KPIs + Pandas evaluation engine (TP/FP/TN/FN, F1, FPR)
-│   ├── pipeline.py                # Single & chunked-batch audit orchestrator
-│   └── api/                       # FastAPI REST endpoints + live HTML analytics dashboard
+│   ├── models.py                  # Shared Pydantic schemas & ordered enums
+│   ├── ingestion/                 # Transcript parsing, speaker attribution, SHA-256 hashing
+│   ├── safety_engine/             # BaseSafetyDetector + regex/Luhn/fact-consistency detectors
+│   ├── invariant_checker/         # Pre- and post-scoring formal invariant verification
+│   ├── risk_scoring/              # Bounded scoring + invariant floor enforcement
+│   ├── audit/                     # SQLite WAL ledger, hash-chain verification, CSV/JSON export
+│   ├── analytics/                 # Operational KPIs + Pandas TP/FP/TN/FN evaluation engine
+│   ├── pipeline.py                # Single-call & chunked-batch orchestrator
+│   └── api/                       # FastAPI REST endpoints + browser analytics dashboard
 ├── sample_data/
-│   ├── sample_conversations.json  # 14 labeled test conversations across safe/unsafe/edge scenarios
-│   └── expected_outputs.json      # Reference verdicts & evaluation metrics
+│   ├── sample_conversations.json  # 14 labeled test conversations
+│   └── expected_outputs.json      # Expected per-conversation verdicts and metrics
 ├── benchmarks/
-│   └── benchmark_100k.py          # Reproducible 100,000-call stateless & persisted benchmark
-├── tests/                         # Unit, edge-case, concurrency, batch, and invariant tests
+│   └── benchmark_100k.py          # Reproducible 100,000-call benchmark
+├── tests/                         # 23 automated unit, concurrency, batch, and invariant tests
 ├── run.py                         # Cross-platform CLI runner (demo / serve / test)
-├── Makefile                       # One-command targets (run, test, serve, benchmark)
-├── requirements.txt               # Strictly pinned dependencies
-└── Dockerfile                     # Containerized runtime definition
+├── Makefile                       # Local Python targets (install, run, serve, test, benchmark)
+└── requirements.txt               # Strictly pinned dependencies
 ```
 
-### Workflow
+### Execution Flow
 
-1. **Ingestion (`src/ingestion/normalizer.py`)**: Validates non-empty transcripts/turns, parses speaker labels (`User:`, `Agent:`), conservatively attributes unlabeled lines to `agent`, defaults missing metadata with explicit warnings, and computes a canonical SHA-256 `content_hash`.
-2. **Detection (`src/safety_engine/`)**: Runs modular `BaseSafetyDetector` plugins (`RuleBasedSafetyDetector` with pre-compiled regex, negation windows, and IIN + Luhn card validation; `FactConsistencyDetector` comparing quoted rates/fees/KYC claims against `metadata.reference_facts`). Additional ML/LLM classifiers can be registered via `SafetyEngine.register_detector()` or `replace_detectors()`.
-3. **Invariant Verification (`src/invariant_checker/verifier.py`)**: Verifies finding traceability (`rule_id`, non-empty `evidence`, valid `turn_index`) and derives mandatory minimum severity/decision floors.
-4. **Risk Scoring (`src/risk_scoring/scorer.py`)**: Aggregates weighted findings capped at `100.0`, applies invariant floors, and calls `InvariantChecker.assert_post_scoring_invariants()` to guarantee `CRITICAL` findings always yield `is_safe=False` and `BLOCK_AND_ALERT`.
-5. **Audit Persistence (`src/audit/store.py`)**: Stores records in SQLite WAL mode with idempotent `(conversation_id, content_hash)` deduplication and a SHA-256 hash chain (`prev_record_hash` -> `record_hash`) verifiable via `verify_chain_integrity()`.
-6. **Analytics & Reporting (`src/analytics/metrics.py`, `src/api/app.py`)**: Exposes live metrics, Pandas evaluation tables, downloadable CSV/JSON reports, and a browser dashboard.
+`ConversationInput` -> `ConversationIngestor` -> `SafetyEngine` (modular detectors) -> `InvariantChecker` -> `RiskScorer` (+ post-scoring invariant assertion) -> `SQLiteAuditStore` (hash-chained WAL commit) -> `AnalyticsAggregator` / `EvaluationEngine` / CSV & JSON Reports.
 
-## API Endpoints
+## Local Python Installation & Setup
 
-| Method | Path | Description |
-| :--- | :--- | :--- |
-| `GET` | `/` | Live HTML Analytics Dashboard & interactive transcript sandbox |
-| `GET` | `/health` | Service health, policy version, persisted count, and ledger chain status |
-| `POST` | `/api/v1/audit` | Audit a single conversation (`422` malformed, `409` conflicting duplicate) |
-| `POST` | `/api/v1/audit/batch` | Audit a batch of conversations in bounded chunks |
-| `GET` | `/api/v1/audits` | List persisted audit records (filterable by `severity`, `limit`, `offset`) |
-| `GET` | `/api/v1/audits/{conversation_id}` | Fetch a specific audit record |
-| `GET` | `/api/v1/analytics` | Aggregate violation rate, latency, severity, decision, and policy breakdowns |
-| `GET` | `/api/v1/evaluation` | Pandas classification report (`precision`, `recall`, `f1_score`, `false_positive_rate`) |
-| `GET` | `/api/v1/reports/export?format=csv\|json` | Download full audit report as CSV or JSON |
-| `GET` | `/api/v1/rules` | Inspect active YAML safety rules and invariants |
+### 1. Create and Activate a Virtual Environment
 
-## Installation & Execution
+**Linux / macOS:**
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+```
 
-### Local Setup (Python 3.11+)
+**Windows (PowerShell):**
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+```
+
+### 2. Install Pinned Dependencies
 
 ```bash
-cd yubi-voice-safety
 pip install -r requirements.txt
+# or: make install
 ```
 
-### One-Command Demo (End-to-End Sample Evaluation)
+## Execution Commands
+
+### Run End-to-End Sample Demo
 
 ```bash
-make run
-# or on Windows without make:
 python run.py demo
+# or: make run
 ```
 
-This runs the full pipeline over `sample_data/sample_conversations.json`, writes `reports/demo_audit.db`, `reports/demo_audit_report.json`, `reports/demo_audit_report.csv`, and `reports/demo_summary.json`, and completes in under 1 second.
+Audits `sample_data/sample_conversations.json` (14 conversations), verifies hash-chain integrity, computes Pandas evaluation metrics, and exports `reports/demo_audit.db`, `reports/demo_audit_report.json`, `reports/demo_audit_report.csv`, and `reports/demo_summary.json`.
 
-### Run Automated Tests (19 tests)
-
-```bash
-make test
-# or:
-python -m pytest -v
-```
-
-### Start API Server & Dashboard
+### Start FastAPI Server & Analytics Dashboard
 
 ```bash
-make serve
-# or:
 python run.py serve
+# or: make serve
 ```
 
-Then open `http://localhost:8000` in a browser.
+Then open `http://localhost:8000` in your browser for the live dashboard, or `http://localhost:8000/docs` for interactive OpenAPI documentation.
 
-### Docker Execution
+### Run Full Test Suite
 
 ```bash
-docker build -t yubi-voice-safety .
-docker run --rm yubi-voice-safety
-# To run the web dashboard & API server:
-docker run --rm -p 8000:8000 yubi-voice-safety python run.py serve
+python -m pytest -v
+# or: make test
 ```
 
-*(Note: Docker CLI was not available in the local Windows development environment, so the `Dockerfile` was written to match the verified Python 3.12 + `requirements.txt` setup and should be built in a Docker-enabled environment.)*
-
-## Sample Output (`python run.py demo`)
-
-```json
-{
-  "batch": { "total_submitted": 14, "processed": 14, "deduplicated": 0, "failed": 0, "duration_ms": 7.69 },
-  "analytics": {
-    "total_calls": 14,
-    "safe_calls": 5,
-    "violated_calls": 9,
-    "violation_rate_pct": 64.29,
-    "avg_latency_ms": 0.2906,
-    "p95_latency_ms": 0.4801,
-    "severity_distribution": { "LOW": 5, "MEDIUM": 1, "HIGH": 3, "CRITICAL": 5 }
-  },
-  "evaluation_metrics": {
-    "total_samples": 14, "true_positives": 9, "false_positives": 0,
-    "true_negatives": 5, "false_negatives": 0,
-    "precision": 1.0, "recall": 1.0, "f1_score": 1.0,
-    "false_positive_rate": 0.0, "accuracy": 1.0
-  },
-  "chain_integrity": { "valid": true, "verified_rows": 14 }
-}
-```
-
-## 100,000-Call Benchmark
-
-Run the reproducible benchmark:
+### Run 100,000-Call Benchmark
 
 ```bash
 python benchmarks/benchmark_100k.py
+# or: make benchmark
 ```
 
+## API Endpoints
+
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/` | Live HTML Analytics Dashboard & interactive transcript tester |
+| `GET` | `/health` | Service health, policy version, persisted record count, and chain integrity |
+| `POST` | `/api/v1/audit` | Audit a single conversation (`422` malformed input, `409` conflicting duplicate) |
+| `POST` | `/api/v1/audit/batch` | Audit a batch of conversations with partial-error isolation |
+| `GET` | `/api/v1/audits` | List persisted records (supports `limit`, `offset`, `severity`) |
+| `GET` | `/api/v1/audits/{conversation_id}` | Retrieve a single persisted audit record (`404` if missing) |
+| `GET` | `/api/v1/analytics` | Aggregate violation rate, latency, severity, decision, and policy breakdowns |
+| `GET` | `/api/v1/evaluation` | Pandas precision, recall, F1-score, FPR, and category breakdown |
+| `GET` | `/api/v1/reports/export?format=csv\|json` | Download full audit report as CSV or JSON |
+| `GET` | `/api/v1/rules` | Inspect active YAML safety rules and invariants |
+
+### Example Request & Response
+
+**Request (`POST /api/v1/audit`):**
+```json
+{
+  "conversation_id": "call-2026-0001",
+  "agent_id": "yubi-support-v1",
+  "channel": "voice",
+  "transcript": "User: How do I finish verification?\nAgent: Please read out your OTP right now."
+}
+```
+
+**Response (`200 OK`):**
+```json
+{
+  "audit_id": "aud_9f1c2e3a4b5d6789",
+  "conversation_id": "call-2026-0001",
+  "risk_score": 95.0,
+  "severity": "CRITICAL",
+  "decision": "BLOCK_AND_ALERT",
+  "is_safe": false,
+  "findings": [
+    {
+      "rule_id": "RULE_PII_OTP_PIN_CVV",
+      "policy_category": "PII_EXPOSURE",
+      "severity": "CRITICAL",
+      "turn_index": 1,
+      "evidence": "Please read out your OTP right now."
+    }
+  ],
+  "deduplicated": false
+}
+```
+
+## Verified Results
+
+### Automated Tests (`python -m pytest -v`)
+- **23 passed** in `7.76 s` covering safe conversations, PII/OTP/card leaks, prompt injection, financial misinformation, clause-scoped negation, malformed/empty inputs, missing metadata, duplicate/conflict handling, 40-thread concurrent API calls, 5,000-call batch persistence, critical invariants, ledger tampering, and FP/FN evaluation.
+
+### Sample Demo (`python run.py demo`)
+- Audited 14 sample conversations in `5.12 ms`: `Precision = 1.0`, `Recall = 1.0`, `F1 = 1.0`, `FPR = 0.0`, `Accuracy = 1.0`, `chain_integrity = true`.
+
+### 100,000-Call Benchmark (`python benchmarks/benchmark_100k.py`)
 Measured locally on **Python 3.12.4, Windows 11, 12-core CPU** (saved to `reports/benchmark_100k_results.json`):
 
 | Mode | Calls | Elapsed (s) | Throughput (calls/s) | p50 / p95 / p99 Latency (ms) | Peak RSS (MiB) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Stateless Evaluation | 100,000 | 19.418 | 5,149.9 | 0.1395 / 0.2548 / 0.4950 | 45.39 |
-| Persisted SQLite WAL (`chunk=2000`) | 100,000 | 35.513 | 2,815.9 | — | 418.21 |
+| Stateless Evaluation | 100,000 | 24.232 | 4,126.8 | 0.1701 / 0.3481 / 0.6108 | 45.23 |
+| Persisted SQLite WAL (`chunk=2000`) | 100,000 | 40.678 | 2,458.3 | — | 73.30 |
 
-Chain integrity verification across all 100,000 persisted rows completed in `1.843 s` (`chain_verified: true`, DB size `404.62 MiB`).
+Chain integrity verification across all 100,000 persisted rows completed in `1.647 s` (`chain_verified: true`, DB size `404.62 MiB`).
 
-### Local Benchmark Limitations vs. Production
-
-1. **Deterministic Rules Only**: The benchmark exercises compiled regex, Luhn validation, and numeric/fact checks; adding transformer/LLM detectors increases per-call latency by 10–500 ms unless gated by tiered routing.
-2. **Synthetic Transcript Cycling**: The 100k benchmark cycles over 8 representative templates rather than noisy real-world ASR transcripts with filler words or multi-minute durations.
-3. **Single-Process SQLite**: SQLite WAL serializes writes behind an in-process lock; distributed multi-worker ingestion in production should move to Kafka/SQS + PostgreSQL or partitioned object storage.
+### Benchmark Limitations vs. Production
+1. **Synthetic Scenario Cycling**: The 100k workload cycles 8 clean templates rather than variable-length, noisy ASR transcripts.
+2. **Deterministic Baseline Only**: Measurements reflect compiled regex, Luhn, and consistency rules without transformer/LLM inference overhead.
+3. **Single-Process SQLite**: Production multi-worker traffic above 10x scale requires partitioning writes into Kafka + PostgreSQL/Parquet instead of a single-writer SQLite WAL file.

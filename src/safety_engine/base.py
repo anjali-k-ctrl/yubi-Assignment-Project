@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from src.models import NormalizedConversation, SafetyFinding, SeverityLevel, SpeakerRole
 
@@ -48,6 +48,16 @@ class PolicyConfiguration(BaseModel):
     decisions: dict[SeverityLevel, str]
     rules: list[RuleDefinition]
     invariants: list[InvariantDefinition] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_invariant_references(self) -> "PolicyConfiguration":
+        defined = {inv.id for inv in self.invariants}
+        for rule in self.rules:
+            if rule.invariant_id and rule.invariant_id not in defined:
+                raise ValueError(
+                    f"Rule '{rule.id}' references undefined invariant_id '{rule.invariant_id}'."
+                )
+        return self
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "PolicyConfiguration":

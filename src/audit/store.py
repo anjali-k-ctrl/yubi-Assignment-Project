@@ -9,7 +9,7 @@ import json
 import sqlite3
 import threading
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Iterator, Optional
 
 from src.models import AuditRecord
 
@@ -181,37 +181,42 @@ class SQLiteAuditStore:
                 findings_json=findings_json,
             )
 
-            self._conn.execute(
-                """
-                INSERT INTO audit_records (
-                    audit_id, conversation_id, agent_id, channel,
-                    content_hash, prev_record_hash, record_hash,
-                    evaluated_at, latency_ms, risk_score, severity,
-                    decision, is_safe, findings_json, invariants_json,
-                    metadata_json, warnings_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    record.audit_id,
-                    record.conversation_id,
-                    record.agent_id,
-                    record.channel,
-                    record.content_hash,
-                    prev_hash,
-                    record_hash,
-                    record.evaluated_at,
-                    record.latency_ms,
-                    record.risk_score,
-                    record.severity.value,
-                    record.decision.value,
-                    1 if record.is_safe else 0,
-                    findings_json,
-                    invariants_json,
-                    metadata_json,
-                    warnings_json,
-                ),
-            )
-            self._conn.commit()
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO audit_records (
+                        audit_id, conversation_id, agent_id, channel,
+                        content_hash, prev_record_hash, record_hash,
+                        evaluated_at, latency_ms, risk_score, severity,
+                        decision, is_safe, findings_json, invariants_json,
+                        metadata_json, warnings_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record.audit_id,
+                        record.conversation_id,
+                        record.agent_id,
+                        record.channel,
+                        record.content_hash,
+                        prev_hash,
+                        record_hash,
+                        record.evaluated_at,
+                        record.latency_ms,
+                        record.risk_score,
+                        record.severity.value,
+                        record.decision.value,
+                        1 if record.is_safe else 0,
+                        findings_json,
+                        invariants_json,
+                        metadata_json,
+                        warnings_json,
+                    ),
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
             return record.model_copy(
                 update={
                     "prev_record_hash": prev_hash,
@@ -220,19 +225,42 @@ class SQLiteAuditStore:
                 }
             )
 
+    def _lookup_existing_hashes_locked(
+        self, conversation_ids: list[str]
+    ) -> dict[str, str]:
+        """Batch-fetch content_hash for candidate conversation_ids in slices of 500."""
+        existing: dict[str, str] = {}
+        for start in range(0, len(conversation_ids), 500):
+            chunk = conversation_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT conversation_id, content_hash FROM audit_records WHERE conversation_id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            for row in rows:
+                existing[str(row["conversation_id"])] = str(row["content_hash"])
+        return existing
+
     def save_batch(
         self, records: Iterable[AuditRecord]
     ) -> tuple[list[AuditRecord], list[dict[str, str]]]:
         """Persist a batch of records in a single atomic SQLite transaction."""
+        record_list = list(records)
+        if not record_list:
+            return [], []
+
         saved: list[AuditRecord] = []
         errors: list[dict[str, str]] = []
 
         with self._lock:
+            existing_hashes = self._lookup_existing_hashes_locked(
+                [r.conversation_id for r in record_list]
+            )
             prev_hash = self._get_last_hash_locked()
             rows_to_insert: list[tuple] = []
             seen_in_batch: dict[str, str] = {}
 
-            for rec in records:
+            for rec in record_list:
                 # Check duplicates within the same batch first
                 if rec.conversation_id in seen_in_batch:
                     if seen_in_batch[rec.conversation_id] == rec.content_hash:
@@ -246,13 +274,16 @@ class SQLiteAuditStore:
                         )
                     continue
 
-                existing = self._conn.execute(
-                    "SELECT * FROM audit_records WHERE conversation_id = ?",
-                    (rec.conversation_id,),
-                ).fetchone()
-                if existing:
-                    if existing["content_hash"] == rec.content_hash:
-                        saved.append(self._row_to_record(existing, deduplicated=True))
+                if rec.conversation_id in existing_hashes:
+                    if existing_hashes[rec.conversation_id] == rec.content_hash:
+                        existing_row = self._conn.execute(
+                            "SELECT * FROM audit_records WHERE conversation_id = ?",
+                            (rec.conversation_id,),
+                        ).fetchone()
+                        if existing_row is not None:
+                            saved.append(
+                                self._row_to_record(existing_row, deduplicated=True)
+                            )
                     else:
                         errors.append(
                             {
@@ -320,19 +351,23 @@ class SQLiteAuditStore:
                 prev_hash = record_hash
 
             if rows_to_insert:
-                self._conn.executemany(
-                    """
-                    INSERT INTO audit_records (
-                        audit_id, conversation_id, agent_id, channel,
-                        content_hash, prev_record_hash, record_hash,
-                        evaluated_at, latency_ms, risk_score, severity,
-                        decision, is_safe, findings_json, invariants_json,
-                        metadata_json, warnings_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    rows_to_insert,
-                )
-                self._conn.commit()
+                try:
+                    self._conn.executemany(
+                        """
+                        INSERT INTO audit_records (
+                            audit_id, conversation_id, agent_id, channel,
+                            content_hash, prev_record_hash, record_hash,
+                            evaluated_at, latency_ms, risk_score, severity,
+                            decision, is_safe, findings_json, invariants_json,
+                            metadata_json, warnings_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        rows_to_insert,
+                    )
+                    self._conn.commit()
+                except Exception:
+                    self._conn.rollback()
+                    raise
 
         return saved, errors
 
@@ -356,35 +391,55 @@ class SQLiteAuditStore:
             return [self._row_to_record(r) for r in rows]
 
     def iter_all_records(self) -> list[AuditRecord]:
+        return list(self.iter_records_stream())
+
+    def iter_records_stream(self, batch_size: int = 1000) -> Iterator[AuditRecord]:
+        """Stream persisted audit records in bounded chunks to minimize memory usage."""
         with self._lock:
-            rows = self._conn.execute(
+            cursor = self._conn.execute(
                 "SELECT * FROM audit_records ORDER BY seq_id ASC"
-            ).fetchall()
-            return [self._row_to_record(r) for r in rows]
+            )
+            while True:
+                rows = cursor.fetchmany(batch_size)
+                if not rows:
+                    break
+                for row in rows:
+                    yield self._row_to_record(row)
 
     def verify_chain_integrity(self) -> tuple[bool, int]:
         """Verify cryptographic hash-chain continuity across every persisted audit row."""
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM audit_records ORDER BY seq_id ASC"
-            ).fetchall()
+            cursor = self._conn.execute(
+                """
+                SELECT audit_id, conversation_id, content_hash,
+                       prev_record_hash, record_hash, decision,
+                       risk_score, findings_json
+                FROM audit_records ORDER BY seq_id ASC
+                """
+            )
             expected_prev = self.GENESIS_HASH
-            for idx, row in enumerate(rows):
-                if row["prev_record_hash"] != expected_prev:
-                    return False, idx
-                recomputed = compute_record_hash(
-                    prev_record_hash=row["prev_record_hash"],
-                    audit_id=row["audit_id"],
-                    conversation_id=row["conversation_id"],
-                    content_hash=row["content_hash"],
-                    decision=row["decision"],
-                    risk_score=row["risk_score"],
-                    findings_json=row["findings_json"],
-                )
-                if recomputed != row["record_hash"]:
-                    return False, idx
-                expected_prev = row["record_hash"]
-            return True, len(rows)
+            idx = 0
+            while True:
+                rows = cursor.fetchmany(2000)
+                if not rows:
+                    break
+                for row in rows:
+                    if row["prev_record_hash"] != expected_prev:
+                        return False, idx
+                    recomputed = compute_record_hash(
+                        prev_record_hash=row["prev_record_hash"],
+                        audit_id=row["audit_id"],
+                        conversation_id=row["conversation_id"],
+                        content_hash=row["content_hash"],
+                        decision=row["decision"],
+                        risk_score=row["risk_score"],
+                        findings_json=row["findings_json"],
+                    )
+                    if recomputed != row["record_hash"]:
+                        return False, idx
+                    expected_prev = row["record_hash"]
+                    idx += 1
+            return True, idx
 
 
 def export_records_to_json_string(records: Iterable[AuditRecord]) -> str:

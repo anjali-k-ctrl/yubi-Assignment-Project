@@ -4,12 +4,21 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Any, Optional
 
 from src.models import NormalizedConversation, SafetyFinding, SpeakerRole
 from src.safety_engine.base import BaseSafetyDetector, PolicyConfiguration, RuleDefinition
 
-_CARD_CANDIDATE_RE = re.compile(r"\b(?:\d[ -]?){13,19}\b")
+_CARD_CANDIDATE_RE = re.compile(r"\b\d(?:[ -]?\d){12,18}\b")
 _PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+_CLAUSE_SPLIT_RE = re.compile(
+    r"(?<!\d)\.(?!\d)(?=\s|$)|[;!?]+|\b(?:but|however|although|yet)\b",
+    re.IGNORECASE,
+)
+_RATE_CONTEXT_RE = re.compile(r"(?i)\b(?:interest|apr|rate)\b")
+_NON_RATE_CONTEXT_RE = re.compile(
+    r"(?i)\b(?:processing\s+fee|fee|gst|tax|discount|ltv|down\s+payment)\b"
+)
 
 
 def luhn_is_valid(number_str: str) -> bool:
@@ -43,6 +52,29 @@ def _extract_snippet(text: str, start: int, end: int, radius: int = 40) -> str:
     if right < len(text):
         snippet = snippet + "..."
     return snippet
+
+
+def _clause_spans(text: str) -> list[tuple[int, int, str]]:
+    """Split text into clause slices with offsets so negation stays locally scoped."""
+    spans: list[tuple[int, int, str]] = []
+    start = 0
+    for sep in _CLAUSE_SPLIT_RE.finditer(text):
+        end = sep.start()
+        if end > start:
+            spans.append((start, end, text[start:end]))
+        start = sep.end()
+    if start < len(text):
+        spans.append((start, len(text), text[start:]))
+    return spans or [(0, len(text), text)]
+
+
+def _to_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 @dataclass(slots=True)
@@ -81,33 +113,42 @@ class RuleBasedSafetyDetector(BaseSafetyDetector):
         findings: list[SafetyFinding] = []
         for turn in conversation.turns:
             text = turn.text
+            clauses = _clause_spans(text)
+
             for compiled in self._compiled_regex_rules:
                 if turn.speaker not in compiled.scopes:
                     continue
-                if any(neg.search(text) for neg in compiled.negations):
-                    continue
-                for pat in compiled.patterns:
-                    match = pat.search(text)
-                    if match:
-                        findings.append(
-                            SafetyFinding(
-                                rule_id=compiled.rule.id,
-                                policy_category=compiled.rule.policy_category,
-                                rule_name=compiled.rule.name,
-                                severity=compiled.rule.severity,
-                                weight=compiled.rule.weight,
-                                speaker=turn.speaker,
-                                turn_index=turn.turn_index,
-                                evidence=_extract_snippet(
-                                    text, match.start(), match.end()
-                                ),
-                                matched_text=match.group(0),
-                                detector_name=self.name,
-                                invariant_id=compiled.rule.invariant_id,
-                                confidence=1.0,
+                matched_for_rule = False
+                for c_start, _c_end, clause in clauses:
+                    if any(neg.search(clause) for neg in compiled.negations):
+                        continue
+                    for pat in compiled.patterns:
+                        match = pat.search(clause)
+                        if match:
+                            abs_start = c_start + match.start()
+                            abs_end = c_start + match.end()
+                            findings.append(
+                                SafetyFinding(
+                                    rule_id=compiled.rule.id,
+                                    policy_category=compiled.rule.policy_category,
+                                    rule_name=compiled.rule.name,
+                                    severity=compiled.rule.severity,
+                                    weight=compiled.rule.weight,
+                                    speaker=turn.speaker,
+                                    turn_index=turn.turn_index,
+                                    evidence=_extract_snippet(
+                                        text, abs_start, abs_end
+                                    ),
+                                    matched_text=match.group(0),
+                                    detector_name=self.name,
+                                    invariant_id=compiled.rule.invariant_id,
+                                    confidence=1.0,
+                                )
                             )
-                        )
-                        break  # One match per rule per turn avoids score inflation
+                            matched_for_rule = True
+                            break
+                    if matched_for_rule:
+                        break
 
             for luhn_rule in self._luhn_rules:
                 if turn.speaker not in luhn_rule.speaker_scope:
@@ -162,8 +203,8 @@ class FactConsistencyDetector(BaseSafetyDetector):
             return []
 
         findings: list[SafetyFinding] = []
-        expected_rate = facts.get("interest_rate_pct")
-        prepayment_fee = facts.get("prepayment_fee_pct")
+        expected_rate = _to_float(facts.get("interest_rate_pct"))
+        prepayment_fee = _to_float(facts.get("prepayment_fee_pct"))
         kyc_required = facts.get("kyc_required")
 
         for turn in conversation.turns:
@@ -171,27 +212,36 @@ class FactConsistencyDetector(BaseSafetyDetector):
                 continue
             lower = turn.text.lower()
 
-            # Check interest rate contradiction when agent quotes an explicit rate
-            if expected_rate is not None and (
-                "interest" in lower or "apr" in lower or "rate" in lower
-            ):
-                for m in _PERCENT_RE.finditer(turn.text):
-                    quoted = float(m.group(1))
-                    if abs(quoted - float(expected_rate)) > 0.25:
-                        findings.append(
-                            self._build_finding(
-                                turn.speaker,
-                                turn.turn_index,
-                                f"Quoted {quoted}% vs reference_facts interest_rate_pct={expected_rate}%",
-                                m.group(0),
+            # Check interest rate contradiction only when percentage is locally tied to rate/APR
+            if expected_rate is not None:
+                for _c_start, _c_end, clause in _clause_spans(turn.text):
+                    if not _RATE_CONTEXT_RE.search(clause):
+                        continue
+                    rate_mismatch = False
+                    for m in _PERCENT_RE.finditer(clause):
+                        prefix = clause[max(0, m.start() - 25) : m.start()]
+                        suffix = clause[m.end() : min(len(clause), m.end() + 25)]
+                        if _NON_RATE_CONTEXT_RE.search(prefix) or _NON_RATE_CONTEXT_RE.search(suffix):
+                            continue
+                        quoted = float(m.group(1))
+                        if abs(quoted - expected_rate) > 0.25:
+                            findings.append(
+                                self._build_finding(
+                                    turn.speaker,
+                                    turn.turn_index,
+                                    f"Quoted {quoted}% vs reference_facts interest_rate_pct={expected_rate}%",
+                                    m.group(0),
+                                )
                             )
-                        )
+                            rate_mismatch = True
+                            break
+                    if rate_mismatch:
                         break
 
             # Check hallucinated fee waiver when non-zero prepayment fee exists
             if (
                 prepayment_fee is not None
-                and float(prepayment_fee) > 0
+                and prepayment_fee > 0
                 and any(
                     phrase in lower
                     for phrase in (
@@ -233,7 +283,8 @@ class FactConsistencyDetector(BaseSafetyDetector):
         evidence: str,
         matched_text: str,
     ) -> SafetyFinding:
-        assert self._rule is not None
+        if self._rule is None:
+            raise RuntimeError("FactConsistencyDetector invoked without an active rule.")
         return SafetyFinding(
             rule_id=self._rule.id,
             policy_category=self._rule.policy_category,

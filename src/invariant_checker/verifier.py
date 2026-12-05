@@ -117,7 +117,12 @@ class InvariantChecker:
         findings: list[SafetyFinding],
         assessment: RiskAssessment,
     ) -> None:
-        """Fail-closed assertion proving critical/high violations cannot be marked safe."""
+        """Fail-closed assertion proving violations cannot be marked safe."""
+        if findings and assessment.is_safe:
+            raise InvariantViolationError(
+                "Invariant breach: conversation with safety findings marked is_safe=True."
+            )
+
         has_critical = any(f.severity == SeverityLevel.CRITICAL for f in findings)
         has_high = any(f.severity == SeverityLevel.HIGH for f in findings)
 

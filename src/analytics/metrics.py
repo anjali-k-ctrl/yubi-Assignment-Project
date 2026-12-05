@@ -16,8 +16,27 @@ class AnalyticsAggregator:
 
     @staticmethod
     def summarize(records: Iterable[AuditRecord]) -> dict[str, Any]:
-        record_list = list(records)
-        total = len(record_list)
+        total = 0
+        safe_calls = 0
+        latencies: list[float] = []
+        score_sum = 0.0
+        sev_counts: Counter[str] = Counter()
+        dec_counts: Counter[str] = Counter()
+        policy_counts: Counter[str] = Counter()
+        rule_counts: Counter[str] = Counter()
+
+        for rec in records:
+            total += 1
+            if rec.is_safe:
+                safe_calls += 1
+            latencies.append(rec.latency_ms)
+            score_sum += rec.risk_score
+            sev_counts[rec.severity.value] += 1
+            dec_counts[rec.decision.value] += 1
+            for finding in rec.findings:
+                policy_counts[finding.policy_category] += 1
+                rule_counts[finding.rule_id] += 1
+
         if total == 0:
             return {
                 "total_calls": 0,
@@ -33,29 +52,17 @@ class AnalyticsAggregator:
                 "rule_breakdown": {},
             }
 
-        safe_calls = sum(1 for r in record_list if r.is_safe)
         violated_calls = total - safe_calls
-        latencies = np.array([r.latency_ms for r in record_list], dtype=float)
-        scores = np.array([r.risk_score for r in record_list], dtype=float)
-
-        sev_counts = Counter(r.severity.value for r in record_list)
-        dec_counts = Counter(r.decision.value for r in record_list)
-        policy_counts: Counter[str] = Counter()
-        rule_counts: Counter[str] = Counter()
-
-        for rec in record_list:
-            for finding in rec.findings:
-                policy_counts[finding.policy_category] += 1
-                rule_counts[finding.rule_id] += 1
+        lat_arr = np.array(latencies, dtype=float)
 
         return {
             "total_calls": total,
             "safe_calls": safe_calls,
             "violated_calls": violated_calls,
             "violation_rate_pct": round((violated_calls / total) * 100.0, 2),
-            "avg_latency_ms": round(float(np.mean(latencies)), 4),
-            "p95_latency_ms": round(float(np.percentile(latencies, 95)), 4),
-            "avg_risk_score": round(float(np.mean(scores)), 2),
+            "avg_latency_ms": round(float(np.mean(lat_arr)), 4),
+            "p95_latency_ms": round(float(np.percentile(lat_arr, 95)), 4),
+            "avg_risk_score": round(score_sum / total, 2),
             "severity_distribution": {
                 s.value: sev_counts.get(s.value, 0) for s in SeverityLevel
             },

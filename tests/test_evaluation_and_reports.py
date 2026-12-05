@@ -1,5 +1,6 @@
 """Tests for Pandas evaluation engine (FP/FN metrics) and CSV/JSON exports."""
 
+import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -72,6 +73,15 @@ def test_sample_dataset_and_report_downloads(tmp_path: Path) -> None:
         res = client.post("/api/v1/audit/batch", json=batch_payload)
         assert res.status_code == 200
         assert res.json()["processed"] == len(conversations)
+
+        expected_path = sample_path.parent / "expected_outputs.json"
+        expected = json.loads(expected_path.read_text(encoding="utf-8"))
+        expected_by_id = expected["expected_decisions_by_conversation_id"]
+        for rec in res.json()["records"]:
+            exp = expected_by_id[rec["conversation_id"]]
+            assert rec["severity"] == exp["severity"], rec["conversation_id"]
+            assert rec["decision"] == exp["decision"], rec["conversation_id"]
+            assert rec["is_safe"] == exp["is_safe"], rec["conversation_id"]
 
         eval_res = client.get("/api/v1/evaluation")
         assert eval_res.status_code == 200
